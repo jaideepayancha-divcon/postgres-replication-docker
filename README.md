@@ -66,88 +66,129 @@ Expected messages: `Waiting for pg-primary...`, then `Taking base backup from pg
 
 ## 3. Verify replication
 
+All queries in this runbook are run in DBeaver. Docker commands are used only to start, stop and watch the containers.
+
+### 3.0 Create the DBeaver connections
+
+Create two PostgreSQL connections (Database > New Database Connection > PostgreSQL), one per server:
+
+| Setting  | Primary connection | Replica connection |
+|----------|--------------------|--------------------|
+| Name     | `pg-primary`       | `pg-replica`       |
+| Host     | `localhost`        | `localhost`        |
+| Port     | `5433`             | `5434`             |
+| Database | `ignition`         | `ignition`         |
+| Username | `postgres`         | `postgres`         |
+| Password | `change_me_postgres` | `change_me_postgres` |
+
+Use the values from `.env` if you changed them. Click **Test Connection**, then open an SQL editor on each connection (SQL Editor > New SQL script, or Ctrl+]). Keep both editors open side by side so you can run a change on the primary and read it back on the replica.
+
+DBeaver runs in auto-commit mode by default, so each statement is committed as you run it. Run a statement with Ctrl+Enter, or a whole script with Alt+X.
+
 ### 3.1 On the primary
 
-```bash
-docker exec -it pg-primary psql -U postgres -d ignition -c "SELECT pg_is_in_recovery();"
+Run in the `pg-primary` editor:
+
+```sql
+SELECT pg_is_in_recovery();
 ```
 
-Expected: `f`
+Expected: `false`
 
-```bash
-docker exec -it pg-primary psql -U postgres -d ignition -c "SELECT client_addr, state, sync_state FROM pg_stat_replication;"
+```sql
+SELECT client_addr, state, sync_state FROM pg_stat_replication;
 ```
 
 Expected: one row with `state = streaming`.
 
 ### 3.2 On the replica
 
-```bash
-docker exec -it pg-replica psql -U postgres -d ignition -c "SELECT pg_is_in_recovery();"
+Run in the `pg-replica` editor:
+
+```sql
+SELECT pg_is_in_recovery();
 ```
 
-Expected: `t`
+Expected: `true`
 
-```bash
-docker exec -it pg-replica psql -U postgres -d ignition -c "SELECT status, sender_host FROM pg_stat_wal_receiver;"
+```sql
+SELECT status, sender_host FROM pg_stat_wal_receiver;
 ```
 
 Expected: `status = streaming`, `sender_host` set to the primary's address.
 
 ### 3.3 Show INSERT, UPDATE and DELETE replicating
 
-Run each change on the primary (port 5433), then read it back from the replica (port 5434). Replication is near-instant, so the replica query can follow immediately.
+Run each change in the **primary** editor, then read it back in the **replica** editor. Replication is near-instant.
 
-Create the table and INSERT:
+Create the table and INSERT (primary):
 
-```bash
-docker exec pg-primary psql -U postgres -d ignition -c "CREATE TABLE repl_demo (id serial PRIMARY KEY, note text);"
-docker exec pg-primary psql -U postgres -d ignition -c "INSERT INTO repl_demo (note) VALUES ('row 1'), ('row 2'), ('row 3');"
-docker exec pg-replica psql -U postgres -d ignition -c "SELECT * FROM repl_demo ORDER BY id;"
+```sql
+CREATE TABLE repl_demo (id serial PRIMARY KEY, note text);
+INSERT INTO repl_demo (note) VALUES ('row 1'), ('row 2'), ('row 3');
+```
+
+Read it back (replica):
+
+```sql
+SELECT * FROM repl_demo ORDER BY id;
 ```
 
 Expected: three rows on the replica.
 
-UPDATE:
+UPDATE (primary), then SELECT (replica):
 
-```bash
-docker exec pg-primary psql -U postgres -d ignition -c "UPDATE repl_demo SET note = 'row 2 (updated)' WHERE id = 2;"
-docker exec pg-replica psql -U postgres -d ignition -c "SELECT * FROM repl_demo ORDER BY id;"
+```sql
+UPDATE repl_demo SET note = 'row 2 (updated)' WHERE id = 2;
+```
+
+```sql
+SELECT * FROM repl_demo ORDER BY id;
 ```
 
 Expected: row 2 shows the new text.
 
-DELETE:
+DELETE (primary), then SELECT (replica):
 
-```bash
-docker exec pg-primary psql -U postgres -d ignition -c "DELETE FROM repl_demo WHERE id = 3;"
-docker exec pg-replica psql -U postgres -d ignition -c "SELECT * FROM repl_demo ORDER BY id;"
+```sql
+DELETE FROM repl_demo WHERE id = 3;
+```
+
+```sql
+SELECT * FROM repl_demo ORDER BY id;
 ```
 
 Expected: row 3 is gone.
 
-Now try a write on the replica, which should fail:
+Now try a write in the **replica** editor, which should fail:
 
-```bash
-docker exec pg-replica psql -U postgres -d ignition -c "INSERT INTO repl_demo (note) VALUES ('should fail');"
+```sql
+INSERT INTO repl_demo (note) VALUES ('should fail');
 ```
 
 Expected: `ERROR: cannot execute INSERT in a read-only transaction`
 
-Leave `repl_demo` in place for the failover test in section 5. Drop it when finished:
+Leave `repl_demo` in place for the failover test in section 5. Drop it when finished (primary):
 
-```bash
-docker exec pg-primary psql -U postgres -d ignition -c "DROP TABLE repl_demo;"
+```sql
+DROP TABLE repl_demo;
 ```
 
 ### 3.4 Which server is the standby?
 
-```bash
-docker exec pg-primary psql -U postgres -tAc "SELECT pg_is_in_recovery();"
-docker exec pg-replica psql -U postgres -tAc "SELECT pg_is_in_recovery();"
+Run on each connection:
+
+```sql
+SELECT pg_is_in_recovery();
 ```
 
-`t` means the server is in recovery (a read-only standby). `f` means it accepts writes (a primary).
+`true` means the server is in recovery (a read-only standby). `false` means it accepts writes (a primary).
+
+To confirm which server a DBeaver editor is connected to, and whether it is a standby, in one result:
+
+```sql
+SELECT inet_server_addr() AS server_ip, pg_is_in_recovery() AS in_recovery;
+```
 
 ---
 
@@ -226,28 +267,30 @@ Expected monitor output: `Primary check failed (1/3)`, `(2/3)`, `(3/3)`, then `P
 
 ### 5.2 Confirm the promotion
 
-Automatic. To promote by hand instead, run:
+Automatic. After the monitor promotes the replica, DBeaver's `pg-replica` connection may still be using its old session. Right-click it and choose **Invalidate/Reconnect**, then run in the `pg-replica` editor:
 
-```bash
-docker exec pg-replica psql -U postgres -d ignition -c "SELECT pg_promote();"
+```sql
+SELECT pg_is_in_recovery();
 ```
 
-Expected: `t`
+Expected: `false` (it was `true` before the failover).
 
-Confirm the replica is now writable:
+To promote by hand instead of waiting for the monitor, run in the `pg-replica` editor:
 
-```bash
-docker exec -it pg-replica psql -U postgres -d ignition -c "SELECT pg_is_in_recovery();"
+```sql
+SELECT pg_promote();
 ```
 
-Expected: `f`
+Expected: `true`
 
-Confirm the data from before the failover survived, and test a write:
+Confirm the data from before the failover survived, and test a write (replica):
 
-```bash
-docker exec pg-replica psql -U postgres -d ignition -c "SELECT * FROM repl_demo ORDER BY id;"
-docker exec pg-replica psql -U postgres -d ignition -c "INSERT INTO repl_demo (note) VALUES ('written after failover');"
+```sql
+SELECT * FROM repl_demo ORDER BY id;
+INSERT INTO repl_demo (note) VALUES ('written after failover');
 ```
+
+The `pg-primary` connection will show a connection error while that container is stopped. This is expected.
 
 ### 5.3 Confirm Ignition reconnects
 
@@ -289,7 +332,7 @@ The init script only runs on an empty volume, so `down -v` is required to re-cre
 | Replica keeps logging `Waiting for pg-primary...` | `docker compose ps`, then `docker compose logs pg-primary` |
 | `pg_basebackup: error: ... password authentication failed` | Check `REPL_USER` and `REPL_PASSWORD` in `.env`; the role is created from them on first start. Run `docker compose down -v` after changing it. |
 | Replica exits with a non-empty data directory error | A previous run left partial data. Run `docker compose down -v`, then start again. |
-| `pg_stat_replication` returns no rows | The replication rule is missing from `pg_hba.conf`. Check `docker exec pg-primary tail -n 3 /var/lib/postgresql/data/pg_hba.conf`. |
+| `pg_stat_replication` returns no rows | The replication rule is missing from `pg_hba.conf`. In DBeaver on the primary, run `SELECT line_number, type, database, user_name, auth_method FROM pg_hba_file_rules;` and look for a `replication` row for the replication user. |
 | Ignition datasource faults with both hosts read-only | Neither host accepts writes. Look for `[failover-monitor]` lines in `docker compose logs pg-replica`, or promote the replica by hand (section 5.2). |
 | Monitor never promotes | It only arms after seeing the primary up once, and it exits after one promotion. Restart the replica (`docker compose restart pg-replica`) to re-arm it. On a VM: `systemctl restart failover-monitor`. |
 | Failover monitor says `Cannot reach pg-replica` | The replica is down or still starting. Check `docker compose logs pg-replica`. |
@@ -305,7 +348,7 @@ The init script only runs on an empty volume, so `down -v` is required to re-cre
 | Stop (keep data) | `docker compose down` |
 | Reset everything | `docker compose down -v` |
 | Logs | `docker compose logs -f pg-replica` |
-| Is primary a standby? | `docker exec pg-primary psql -U postgres -tAc "SELECT pg_is_in_recovery();"` |
-| Is replica a standby? | `docker exec pg-replica psql -U postgres -tAc "SELECT pg_is_in_recovery();"` |
-| Replication status | `docker exec pg-primary psql -U postgres -c "SELECT * FROM pg_stat_replication;"` |
-| Promote replica | `docker exec pg-replica psql -U postgres -c "SELECT pg_promote();"` |
+| Is this server a standby? (DBeaver, either connection) | `SELECT pg_is_in_recovery();` |
+| Replication status (DBeaver, primary) | `SELECT * FROM pg_stat_replication;` |
+| Promote replica (DBeaver, replica) | `SELECT pg_promote();` |
+| Simulate primary failure | `docker stop pg-primary` |
