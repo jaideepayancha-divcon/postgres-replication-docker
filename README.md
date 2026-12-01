@@ -4,6 +4,76 @@ This runbook runs a primary and a replica as Docker containers on one host, then
 
 This setup is for demonstration and training.
 
+## What is replication in PostgreSQL?
+
+Replication keeps one or more copies of a database in step with the original. One server is the **primary** (it accepts reads and writes). The others are **replicas**, also called **standbys**, which receive every change from the primary. A replica can answer read-only queries while it waits, and it can take over if the primary fails.
+
+![PostgreSQL streaming replication: applications write to the primary, the primary records each change in the WAL and streams it to the standby, which replays it and serves read-only queries](docs/streaming-replication.svg)
+
+### Why use it
+
+- **High availability and disaster recovery.** If the primary fails, a copy in another host, rack or data center can take over. PostgreSQL does not fail over automatically on its own; promotion is done by an operator or by extra tooling.
+- **Read scaling.** Read-only traffic (reports, dashboards) can go to a replica so it does not slow down the primary.
+- **Geographic performance.** A replica close to remote users reduces read latency.
+- **Safe testing.** A replica is a place to benchmark queries or test changes without touching production.
+
+### How streaming replication works
+
+PostgreSQL records every insert, update and delete in the **write-ahead log (WAL)** before it changes the data files. Replication reuses that log:
+
+1. A transaction commits on the primary, and the change is written to the WAL first.
+2. The primary sends the WAL records to each standby over a normal PostgreSQL connection (`max_wal_senders` controls how many standbys can connect).
+3. The standby receives the records and **replays** them against its own data files, continuously, so it stays close behind the primary.
+4. With `hot_standby = on`, the standby accepts read-only queries while it replays. Writes are rejected until it is promoted.
+
+A standby starts from a **base backup** of the primary (`pg_basebackup`), then follows the WAL from that point. The `-R` option of `pg_basebackup` writes `standby.signal` and the connection settings, which is what makes the copy start as a standby.
+
+### Types of replication
+
+| Type | What is copied | Typical use |
+|------|----------------|-------------|
+| **Physical (streaming)** | The whole cluster at byte level, by shipping WAL records | Standby servers, failover, read replicas, off-site copies. **This runbook uses it.** |
+| **Logical** | Row changes for chosen tables, applied on the target as data changes | Major-version upgrades, migrations, sending only part of a database elsewhere |
+
+For physical replication you also choose when the primary reports a commit as done:
+
+| Mode | The primary waits for | Trade-off |
+|------|-----------------------|-----------|
+| **Asynchronous** (default, used here) | Nothing from the standby | Fastest writes. A transaction already committed on the primary can be lost if it crashes before the standby receives it. |
+| **Synchronous, write** | The standby to receive and write the WAL to disk | No confirmed transaction is lost. Slower commits, and the standby may not have replayed the change yet. |
+| **Synchronous, apply** | The standby to replay the change | Strongest consistency and the fastest, safest failover. Highest commit latency, and a slow standby slows the primary. |
+
+The mode can be set per transaction, so it can be tuned for the operations that need it.
+
+### Trade-offs to be aware of
+
+- **Replication lag.** A standby can serve stale reads if it falls behind, for example during heavy write bursts or while replay waits on a long lock. Do not use a replica for reads that must be current to the second without checking the lag.
+- **Failover is a decision, not a feature.** Promoting a standby is easy. Deciding when it is safe, and stopping the old primary from coming back writable, is the hard part. See sections 5 and 6.
+- **More moving parts.** More servers means more to configure, monitor and keep on the same PostgreSQL major version.
+
+### Best practices
+
+- Choose the commit mode deliberately: asynchronous when throughput matters most, synchronous when you cannot lose confirmed transactions.
+- Set the replication parameters on purpose and test them before production: `hot_standby`, `max_wal_senders`, `max_replication_slots`, `max_wal_size`, `wal_keep_size` (how much WAL the primary keeps for standbys), and `hot_standby_feedback` (reduces queries cancelled on the standby).
+- Keep backups as well. A replica copies mistakes (a bad `DELETE`) as faithfully as good data, so it is not a backup.
+- Monitor replication. On the primary, `pg_stat_replication` shows each standby and its lag. On the standby, `pg_stat_wal_receiver` shows the connection. Alert when a standby stops streaming.
+- Split very large writes into smaller batches, and keep `ACCESS EXCLUSIVE` locks short. Both can stall replay on the standby.
+- Plan failover and failback ahead of time, and rehearse them. This runbook does it by hand.
+
+### What this runbook sets up
+
+| Choice | In this runbook |
+|--------|-----------------|
+| Replication type | Physical streaming replication |
+| Commit mode | Asynchronous |
+| Standby | Hot standby: read-only queries allowed |
+| Failover | Manual promotion with `SELECT pg_promote();` |
+| Failback | Rebuild the old primary as a standby of the new primary |
+
+*Background summarized from Tiger Data, [Best practices for Postgres database replication](https://www.tigerdata.com/learn/best-practices-for-postgres-database-replication). The diagram above was drawn for this runbook.*
+
+---
+
 ## Project layout
 
 ```

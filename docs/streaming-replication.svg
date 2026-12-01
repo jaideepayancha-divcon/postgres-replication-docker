@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 450" width="900" height="450" role="img" aria-labelledby="t d" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">PostgreSQL streaming replication</title>
+  <desc id="d">Applications write to the primary. The primary writes each change to the write-ahead log, then to its data files, and streams the log to the standby. The standby receives and replays the log into its own data files and serves read-only queries. If the primary fails, the standby can be promoted.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#334155"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#b45309"/>
+    </marker>
+  </defs>
+
+  <!-- background so the diagram reads the same in light and dark themes -->
+  <rect x="0" y="0" width="900" height="450" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+
+  <!-- clients -->
+  <rect x="75" y="18" width="240" height="40" rx="8" fill="#f1f5f9" stroke="#64748b"/>
+  <text x="195" y="43" text-anchor="middle" font-size="14" fill="#0f172a">Applications: reads + writes</text>
+  <line x1="195" y1="58" x2="195" y2="88" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="585" y="18" width="240" height="40" rx="8" fill="#f1f5f9" stroke="#64748b"/>
+  <text x="705" y="43" text-anchor="middle" font-size="14" fill="#0f172a">Applications: read-only queries</text>
+  <line x1="705" y1="88" x2="705" y2="58" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- primary -->
+  <rect x="30" y="90" width="330" height="290" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="195" y="118" text-anchor="middle" font-size="16" font-weight="600" fill="#1e3a8a">Primary (read-write)</text>
+
+  <rect x="55" y="135" width="280" height="44" rx="6" fill="#ffffff" stroke="#2563eb"/>
+  <text x="195" y="162" text-anchor="middle" font-size="13" fill="#0f172a">1. Transaction: INSERT / UPDATE / DELETE</text>
+  <line x1="195" y1="179" x2="195" y2="198" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="55" y="200" width="280" height="44" rx="6" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+  <text x="195" y="227" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a">2. Change recorded in the WAL first</text>
+  <line x1="195" y1="244" x2="195" y2="263" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="55" y="265" width="280" height="44" rx="6" fill="#ffffff" stroke="#2563eb"/>
+  <text x="195" y="292" text-anchor="middle" font-size="13" fill="#0f172a">Data files updated</text>
+
+  <!-- WAL stream -->
+  <line x1="335" y1="222" x2="565" y2="222" stroke="#334155" stroke-width="3" marker-end="url(#arrow)"/>
+  <text x="450" y="205" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a">WAL stream</text>
+  <text x="450" y="244" text-anchor="middle" font-size="12" fill="#334155">TCP 5432</text>
+  <text x="450" y="260" text-anchor="middle" font-size="12" fill="#334155">asynchronous by default</text>
+
+  <!-- standby -->
+  <rect x="540" y="90" width="330" height="290" rx="10" fill="#f0fdf4" stroke="#16a34a" stroke-width="2"/>
+  <text x="705" y="118" text-anchor="middle" font-size="16" font-weight="600" fill="#14532d">Standby / replica (read-only)</text>
+
+  <rect x="565" y="200" width="280" height="44" rx="6" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+  <text x="705" y="227" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a">3. WAL receiver gets the stream</text>
+  <line x1="705" y1="244" x2="705" y2="263" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="565" y="265" width="280" height="44" rx="6" fill="#ffffff" stroke="#16a34a"/>
+  <text x="705" y="292" text-anchor="middle" font-size="13" fill="#0f172a">4. WAL replayed continuously</text>
+  <line x1="705" y1="309" x2="705" y2="328" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="565" y="330" width="280" height="44" rx="6" fill="#ffffff" stroke="#16a34a"/>
+  <text x="705" y="357" text-anchor="middle" font-size="13" fill="#0f172a">Data files: copy of the primary</text>
+
+  <!-- failover -->
+  <line x1="360" y1="395" x2="540" y2="395" stroke="#b45309" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrowRed)"/>
+  <text x="450" y="420" text-anchor="middle" font-size="13" fill="#92400e">If the primary fails: pg_promote()</text>
+  <text x="450" y="437" text-anchor="middle" font-size="12" fill="#92400e">makes the standby the new primary</text>
+</svg>
