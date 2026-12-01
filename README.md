@@ -412,3 +412,227 @@ The init script only runs on an empty volume, so `down -v` is required to re-cre
 | Replication status (DBeaver, primary) | `SELECT * FROM pg_stat_replication;` |
 | Promote replica (DBeaver, replica) | `SELECT pg_promote();` |
 | Simulate primary failure | `docker stop pg-primary` |
+
+---
+
+## 10. Configure replication on two Linux VMs
+
+This section sets up the same primary and standby on two Linux VMs, with commands. Do it after the demo, once PostgreSQL is installed on both VMs. Promotion and failback work as in sections 5 and 6.
+
+Example values used below. Replace them with your own:
+
+| Item | Value |
+|------|-------|
+| VM A (primary) | `10.0.0.11` |
+| VM B (standby) | `10.0.0.12` |
+| Ignition gateway | `10.0.0.20` |
+| Database | `ignition` |
+| Replication role | `replicator` |
+| Application role | `ignition_user` |
+
+Paths differ by distribution. Set these variables on each VM before running the commands that use them:
+
+| Variable | Debian / Ubuntu | RHEL / Rocky |
+|----------|-----------------|--------------|
+| `PGDATA` | `/var/lib/postgresql/16/main` | `/var/lib/pgsql/16/data` |
+| `PG_BIN` | `/usr/lib/postgresql/16/bin` | `/usr/pgsql-16/bin` |
+| Service | `postgresql` | `postgresql-16` |
+
+```bash
+# Debian / Ubuntu
+export PGDATA=/var/lib/postgresql/16/main PG_BIN=/usr/lib/postgresql/16/bin PG_SVC=postgresql
+# RHEL / Rocky
+export PGDATA=/var/lib/pgsql/16/data PG_BIN=/usr/pgsql-16/bin PG_SVC=postgresql-16
+```
+
+### 10.1 Prerequisites (both VMs)
+
+- The **same PostgreSQL major version** (16) on both VMs. Streaming replication does not work across major versions.
+- PostgreSQL installed and running on both VMs. For example:
+
+  ```bash
+  # Debian / Ubuntu
+  sudo apt-get install -y postgresql-16
+
+  # RHEL / Rocky (after adding the PGDG repository)
+  sudo dnf install -y postgresql16-server
+  sudo /usr/pgsql-16/bin/postgresql-16-setup initdb
+  sudo systemctl enable --now postgresql-16
+  ```
+
+- The VMs can reach each other on TCP port 5432, and the Ignition gateway can reach both.
+- Clocks in sync (`timedatectl`), which makes logs and lag easier to read.
+
+### 10.2 Configure the primary (VM A)
+
+**1. Set the replication settings.** `ALTER SYSTEM` works on every distribution and stores the settings in `postgresql.auto.conf` inside `PGDATA`:
+
+```bash
+sudo -u postgres psql <<'SQL'
+ALTER SYSTEM SET listen_addresses = '*';
+ALTER SYSTEM SET wal_level = 'replica';
+ALTER SYSTEM SET max_wal_senders = 10;
+ALTER SYSTEM SET max_replication_slots = 10;
+ALTER SYSTEM SET hot_standby = 'on';
+ALTER SYSTEM SET wal_log_hints = 'on';
+SQL
+```
+
+`hot_standby` makes a server answer read queries while it is a standby, and `wal_log_hints` lets you use `pg_rewind` later. Because the standby is copied from this server, it gets the same settings, which it needs if the roles are ever swapped. You can use a specific address instead of `'*'` for `listen_addresses`.
+
+**2. Create the replication role and the application role and database.** Use `\password` so the passwords are typed at a prompt and do not appear in your shell history or the process list:
+
+```bash
+sudo -u postgres psql
+```
+
+```sql
+CREATE ROLE replicator WITH REPLICATION LOGIN;
+\password replicator
+
+CREATE ROLE ignition_user WITH LOGIN;
+\password ignition_user
+
+CREATE DATABASE ignition OWNER ignition_user;
+\q
+```
+
+**3. Allow the connections in `pg_hba.conf`.** Find the file, then add the rules:
+
+```bash
+sudo -u postgres psql -tAc "SHOW hba_file;"
+```
+
+Add these lines to that file, with your addresses:
+
+```
+# Replication from the standby (VM B). Also add VM A's address on VM B, see 10.3.
+host    replication   replicator     10.0.0.12/32   scram-sha-256
+# Ignition gateway
+host    ignition      ignition_user  10.0.0.20/32   scram-sha-256
+```
+
+Restrict each rule to a specific address. Do not use `all` addresses outside a demo.
+
+**4. Open the firewall** for the standby and the Ignition gateway only:
+
+```bash
+# Ubuntu (ufw)
+sudo ufw allow from 10.0.0.12 to any port 5432 proto tcp
+sudo ufw allow from 10.0.0.20 to any port 5432 proto tcp
+
+# RHEL / Rocky (firewalld)
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.12" port port="5432" protocol="tcp" accept'
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.20" port port="5432" protocol="tcp" accept'
+sudo firewall-cmd --reload
+```
+
+**5. Restart PostgreSQL.** `wal_level`, `max_wal_senders` and `listen_addresses` need a restart, not just a reload:
+
+```bash
+sudo systemctl restart "$PG_SVC"
+sudo -u postgres psql -tAc "SELECT pg_is_in_recovery();"      # f
+```
+
+### 10.3 Configure the standby (VM B)
+
+**1. Stop PostgreSQL and empty its data directory.** The data on a freshly installed VM B is replaced by a copy of VM A, so this removes the default empty cluster:
+
+```bash
+sudo systemctl stop "$PG_SVC"
+sudo -u postgres find "$PGDATA" -mindepth 1 -delete
+```
+
+**2. Store the replication password** in a `.pgpass` file for the `postgres` user, so the base backup and later reconnections do not ask for it:
+
+```bash
+PGHOME=$(getent passwd postgres | cut -d: -f6)
+sudo -u postgres touch "$PGHOME/.pgpass"
+sudo chmod 0600 "$PGHOME/.pgpass"
+sudo -u postgres nano "$PGHOME/.pgpass"
+```
+
+Put one line in it, with VM A's address and the replication password:
+
+```
+10.0.0.11:5432:*:replicator:<replication password>
+```
+
+**3. Copy VM A with `pg_basebackup`.** `-R` writes `standby.signal` and `primary_conninfo`, which makes VM B start as a standby that streams from VM A:
+
+```bash
+sudo -u postgres "$PG_BIN/pg_basebackup" \
+     -h 10.0.0.11 -p 5432 -U replicator \
+     -D "$PGDATA" -Fp -Xs -P -R
+```
+
+**4. Start PostgreSQL on VM B:**
+
+```bash
+sudo systemctl start "$PG_SVC"
+```
+
+**5. Allow VM A in this VM's `pg_hba.conf`** so the roles can be swapped after a failover (VM A then connects to VM B for replication). Find the file:
+
+```bash
+sudo -u postgres psql -tAc "SHOW hba_file;"
+```
+
+Add these lines to it:
+
+```
+host    replication   replicator     10.0.0.11/32   scram-sha-256
+host    ignition      ignition_user  10.0.0.20/32   scram-sha-256
+```
+
+On RHEL, `pg_hba.conf` is inside `PGDATA` and was copied from VM A, so only add the VM A line. On Debian/Ubuntu it lives under `/etc/postgresql/16/main/` and was not copied, so add both lines. Open the firewall for `10.0.0.11` and `10.0.0.20` the same way as in 10.2, step 4.
+
+**6. Reload to apply the `pg_hba.conf` change:**
+
+```bash
+sudo systemctl reload "$PG_SVC"
+```
+
+### 10.4 Verify replication
+
+On VM A, the standby should be streaming:
+
+```bash
+sudo -u postgres psql -c "SELECT client_addr, state, sync_state FROM pg_stat_replication;"
+```
+
+Expected: one row for `10.0.0.12` with `state = streaming`.
+
+On VM B, it should be in recovery and receiving WAL:
+
+```bash
+sudo -u postgres psql -tAc "SELECT pg_is_in_recovery();"                  # t
+sudo -u postgres psql -c "SELECT status, sender_host FROM pg_stat_wal_receiver;"
+```
+
+Test that data replicates, using the DBeaver steps in section 3.3 with the connections pointing at VM A (`10.0.0.11:5432`) and VM B (`10.0.0.12:5432`). If you prefer the shell, run `CREATE TABLE`, `INSERT`, `UPDATE` and `DELETE` on VM A and `SELECT` on VM B.
+
+### 10.5 Ignition connection
+
+Use both VMs in the JDBC URL. With `targetServerType=primary`, the driver connects to whichever server is writable, so it follows a manual promotion without changing the datasource:
+
+| Setting | Value |
+|---------|-------|
+| Connect URL | `jdbc:postgresql://10.0.0.11:5432,10.0.0.12:5432/ignition` |
+| Username | `ignition_user` |
+| Extra properties | `autosave=always;cleanupSavepoints=true;targetServerType=primary` |
+
+### 10.6 Failover and failback
+
+Promotion is manual: follow section 5.2 and 5.3 on VM B. When VM A comes back, rebuild it as a standby of VM B before it takes any traffic, as described in section 6.2.
+
+### 10.7 Troubleshooting
+
+| Symptom | Check |
+|---------|-------|
+| `pg_basebackup: error: connection to server ... failed` | Firewall on VM A, `listen_addresses`, and that PostgreSQL on VM A was **restarted** after the settings change. |
+| `no pg_hba.conf entry for replication connection` | The `replication` line for VM B's address is missing on VM A, or `pg_hba.conf` was not reloaded. |
+| `password authentication failed for user "replicator"` | Wrong password in `.pgpass`, or the `.pgpass` file is not mode `0600` and owned by `postgres`. |
+| `pg_basebackup: error: directory ... exists but is not empty` | Empty `PGDATA` first (10.3, step 1). |
+| `pg_stat_replication` on VM A returns no rows | VM B is not running or cannot connect. On VM B, check the PostgreSQL log (`journalctl -u "$PG_SVC"` or `$PGDATA/log`). |
+| VM B starts but is not in recovery | `standby.signal` is missing. Repeat the base backup with `-R`. |
