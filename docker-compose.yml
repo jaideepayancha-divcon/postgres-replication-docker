@@ -1,0 +1,48 @@
+services:
+  pg-primary:
+    image: postgres:16
+    container_name: pg-primary
+    environment:
+      POSTGRES_PASSWORD: change_me_postgres
+      POSTGRES_DB: ignition
+      REPL_PASSWORD: change_me_replication
+      IGNITION_PASSWORD: change_me_ignition
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - hot_standby=on
+    volumes:
+      - primary-data:/var/lib/postgresql/data
+      - ./primary-init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "5433:5432"
+    networks: [pgnet]
+
+  pg-replica:
+    image: postgres:16
+    container_name: pg-replica
+    depends_on:
+      - pg-primary
+    environment:
+      POSTGRES_PASSWORD: change_me_postgres
+      REPL_PASSWORD: change_me_replication
+    entrypoint: ["/bin/bash", "/replica-entrypoint.sh"]
+    volumes:
+      - replica-data:/var/lib/postgresql/data
+      - ./replica-entrypoint.sh:/replica-entrypoint.sh:ro
+    ports:
+      - "5434:5432"
+    networks: [pgnet]
+
+volumes:
+  primary-data:
+  replica-data:
+
+networks:
+  pgnet:
