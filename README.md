@@ -11,9 +11,13 @@ pg-replication-docker/
 ├── docker-compose.yml
 ├── primary-init/
 │   └── 01-replication.sh      # creates replicator and ignition_user roles, allows replication
+├── primary-entrypoint.sh      # runs start-guard.sh, then the normal postgres entrypoint
+├── start-guard.sh             # refuses to start an old primary if the other server was promoted
 ├── replica-entrypoint.sh      # takes a base backup on first start, then runs as standby
 ├── failover-monitor.sh        # runs on the standby; promotes it locally if the primary goes down
-└── vm/failover-monitor.service  # systemd unit for the same script on a standby VM
+├── vm/failover-monitor.service  # systemd unit for the same script on a standby VM
+├── vm/postgresql-guard.conf   # systemd drop-in that runs start-guard.sh before PostgreSQL starts
+└── vm/rebuild-standby.sh      # failback: rebuilds the old primary VM as a standby of the new primary
 ```
 
 | Container  | Role                                   | Host port | Container port |
@@ -247,7 +251,16 @@ journalctl -u failover-monitor -f      # watch its output
 
 The monitor uses the local socket to check `pg_is_in_recovery()`, so the `postgres` OS user must be able to connect locally (the default on Debian and RHEL packages).
 
-Limits: it does not fence the old primary. If the primary looks down only because the standby VM lost the network (not because the primary failed), you get two writable servers (split brain). For production, use Patroni or repmgr, or a witness host.
+### Fencing and the start guard (keeping the old primary read-only)
+
+Two guards stop the old primary from becoming a second writable server:
+
+1. **Fencing in the monitor (`FENCE_CMD`).** Before promoting, the monitor can run a command that stops the old primary, so the two are never writable at once. On VMs this is an SSH `pg_ctl stop -m immediate`, a hypervisor power-off (strongest), or a firewall block. Set `FENCE_REQUIRED=true` to refuse to promote unless fencing succeeds, or `false` to promote anyway when the primary is unreachable. Examples are in [vm/failover-monitor.service](vm/failover-monitor.service). It is empty in the Docker demo, because the replica container cannot stop another container.
+2. **Start guard (`start-guard.sh`).** Fencing cannot reach a server that is down, and a down server can come back later. The guard runs before PostgreSQL starts. If the other server is reachable and read-write, and this server is not already a configured standby (no `standby.signal`), it **refuses to start** and tells you to rebuild it first. A rebuilt standby (see section 6) starts normally. If the peer is unreachable or the check cannot log in, the server is allowed to start (fail-open), so one dead server never blocks the other.
+
+In the demo, the guard runs in `primary-entrypoint.sh`. After the failover test, run `docker start pg-primary` and then `docker logs pg-primary`: it exits with `REFUSING TO START`. On the VMs, install [vm/postgresql-guard.conf](vm/postgresql-guard.conf) as a systemd drop-in on **both** VMs, with `PEER_HOST` set to the other VM. The check logs in as the replication role to the peer's `postgres` database, so allow that in the peer's `pg_hba.conf` and store the password in `~postgres/.pgpass` (mode 0600). Test it: if the password is wrong, the guard silently allows the start.
+
+These guards reduce split-brain risk but do not remove it. A primary that is alive but cut off from the network when the standby promotes, with `FENCE_REQUIRED=false`, still accepts writes from clients that can reach it. For production, use fencing that cannot fail silently (hypervisor power-off with `FENCE_REQUIRED=true`), or Patroni or repmgr.
 
 ### 5.1 Simulate the primary failing
 
@@ -300,7 +313,7 @@ The multi-host URL now connects to `pg-replica`, because `pg-primary` is down an
 
 ## 6. Failback
 
-Do not restart the old primary as a primary. It has diverged from the new primary. Rebuild it as a standby from the new primary:
+Do not restart the old primary as a primary. It has diverged from the new primary. The start guard enforces this: `docker start pg-primary` will exit with `REFUSING TO START` while the replica is the writable server. Rebuild it as a standby from the new primary:
 
 ```bash
 docker compose stop pg-replica pg-primary
@@ -310,7 +323,40 @@ docker compose up -d
 
 `down -v` removes the volumes, so the primary is initialized again. This is a full reset. It is fine for a demo, but it discards the data.
 
-For a real failback, keep the data, make the current primary the source, and rebuild the old primary with `pg_basebackup`, as described in the VM guide, section 7.1.
+For a real failback, keep the data and rebuild the old primary as a standby of the new primary. See the next section.
+
+### Failback on the VMs
+
+**Why replication stops.** After the monitor promotes the standby, it becomes an independent primary. The old primary, when it comes back, is also a primary (it has no `standby.signal`). The two servers have diverged, and nothing reconnects them. Replication only resumes if you rebuild the old primary as a standby of the new one.
+
+**Procedure** (VM A was the primary and failed; VM B was promoted):
+
+1. **Keep VM A out of service.** Do not let clients reach VM A. With `postgresql-guard.conf` installed, VM A also refuses to start as a primary while VM B is writable. On VM A, run `sudo systemctl disable --now postgresql` (or the RHEL name, `postgresql-16`) until it is rebuilt. If VM A is only partitioned, not dead, stop its Postgres first.
+2. **Confirm VM B is the primary.** On VM B, `SELECT pg_is_in_recovery();` returns `false`. Point applications (Ignition) at VM B.
+3. **Rebuild VM A as a standby of VM B.** Run [vm/rebuild-standby.sh](vm/rebuild-standby.sh) on VM A as root:
+
+   ```bash
+   sudo NEW_PRIMARY_HOST=<vm-b-ip> \
+        PGDATA=/var/lib/postgresql/16/main PG_BIN=/usr/lib/postgresql/16/bin \
+        ./rebuild-standby.sh
+   ```
+
+   The script prompts for the replication password, so it does not end up in shell history or in the process list. It passes the password to PostgreSQL tools through a temporary `0600` passfile that is deleted when the script exits.
+
+   It stops Postgres, **moves the old data aside** (it is never deleted, so any rows written to VM A after the failover can be recovered from it), copies VM B with `pg_basebackup -R`, and starts VM A as a standby. Re-enable the service afterwards: `sudo systemctl enable postgresql`.
+4. **Verify.** On VM B, `SELECT client_addr, state FROM pg_stat_replication;` shows VM A with `state = streaming`. On VM A, `SELECT pg_is_in_recovery();` returns `true`.
+5. **Swap the monitor.** The standby is now VM A, so the monitor belongs on VM A with `PRIMARY_HOST` set to VM B. On VM B, run `sudo systemctl disable --now failover-monitor`. On VM A, install the unit and enable it (section 5). The monitor only ever runs on the current standby.
+6. **Fail back to VM A (optional).** Repeat the same steps with the roles reversed: stop VM B's writes, promote VM A (`SELECT pg_promote();`), rebuild VM B as a standby. A planned switch is cleaner than a failover, because you can stop writes first.
+
+**One-time setup that makes this work on the VMs**
+
+- `pg_hba.conf` on **both** VMs must allow the replication user from the other VM's address (`host replication replicator <other-vm-ip>/32 scram-sha-256`). After a role swap, the new primary needs this rule too.
+- Both VMs need the same `wal_level`, `max_wal_senders`, `hot_standby` settings, because either can be the primary.
+- Store the replication password in `~postgres/.pgpass` on both VMs if you do not want to pass it on the command line.
+- Optionally use a **replication slot** for the standby, so the primary keeps WAL while the standby is briefly down. Monitor disk use, because a slot for a standby that never returns fills the primary's disk.
+- If you want faster failback on a large database, `pg_rewind` can re-sync the old primary without a full copy. It needs `wal_log_hints = on` (or data checksums) on the old primary **before** the failure. `rebuild-standby.sh` uses a full `pg_basebackup` because it always works.
+
+**Preventing split brain.** The monitor cannot stop an old primary that is still running but unreachable. For production, add fencing: power off or isolate the old primary through the hypervisor or a load balancer before promoting, or use Patroni or repmgr, which handle this.
 
 ---
 

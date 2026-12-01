@@ -18,6 +18,11 @@ Environment=PGDATA=/var/lib/postgresql/16/main
 Environment=PG_BIN=/usr/lib/postgresql/16/bin
 Environment=CHECK_INTERVAL=2
 Environment=FAIL_THRESHOLD=3
+# Optional fencing, run before promotion. Examples (pick one; needs SSH keys for the postgres user):
+#   Environment="FENCE_CMD=ssh -o ConnectTimeout=5 postgres@10.0.0.11 'pg_ctl stop -m immediate -D /var/lib/postgresql/16/main'"
+#   Environment="FENCE_CMD=/usr/local/bin/power-off-vm-a.sh"      # hypervisor API call (strongest)
+# FENCE_REQUIRED=true: never promote unless fencing succeeds. false: promote anyway.
+Environment=FENCE_REQUIRED=false
 ExecStart=/usr/local/bin/failover-monitor.sh
 # The script exits 0 after promoting; do not restart it, or it would re-arm.
 Restart=on-failure

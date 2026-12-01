@@ -17,6 +17,12 @@
 #                              (Debian/Ubuntu: /usr/lib/postgresql/16/bin)
 #   CHECK_INTERVAL   2         seconds between checks
 #   FAIL_THRESHOLD   3         consecutive failures before promoting
+#   FENCE_CMD        ""        optional command run BEFORE promoting to stop the old
+#                              primary (e.g. ssh stop, hypervisor power-off, firewall
+#                              block). Empty = no fencing (the Docker demo).
+#   FENCE_REQUIRED   false     true = do not promote unless FENCE_CMD succeeds (safest,
+#                              but no failover if the primary cannot be fenced).
+#                              false = promote anyway and rely on start-guard.sh.
 set -u
 
 PRIMARY_HOST="${PRIMARY_HOST:?PRIMARY_HOST is required}"
@@ -24,6 +30,8 @@ PRIMARY_PORT="${PRIMARY_PORT:-5432}"
 PGDATA="${PGDATA:?PGDATA is required}"
 CHECK_INTERVAL="${CHECK_INTERVAL:-2}"
 FAIL_THRESHOLD="${FAIL_THRESHOLD:-3}"
+FENCE_CMD="${FENCE_CMD:-}"
+FENCE_REQUIRED="${FENCE_REQUIRED:-false}"
 [ -n "${PG_BIN:-}" ] && PATH="$PG_BIN:$PATH"
 
 log() { echo "[failover-monitor $(date +%H:%M:%S)] $*"; }
@@ -52,6 +60,20 @@ while true; do
   if [ "$failures" -ge "$FAIL_THRESHOLD" ]; then
     case "$(local_in_recovery)" in
       t)
+        # Fence first: stop the old primary from accepting writes before this
+        # server becomes writable, so the two are never writable at the same time.
+        if [ -n "$FENCE_CMD" ]; then
+          log "Fencing old primary: $FENCE_CMD"
+          if bash -c "$FENCE_CMD"; then
+            log "Fencing succeeded."
+          elif [ "$FENCE_REQUIRED" = "true" ]; then
+            log "Fencing FAILED and FENCE_REQUIRED=true. NOT promoting; will retry."
+            sleep "$CHECK_INTERVAL"
+            continue
+          else
+            log "Fencing failed (primary may be unreachable). Promoting anyway; start-guard.sh stops it returning as a primary."
+          fi
+        fi
         log "Primary is down. Promoting local standby..."
         if pg_ctl promote -D "$PGDATA" -w; then
           log "Promotion complete. This server is now read-write. Monitor exiting."

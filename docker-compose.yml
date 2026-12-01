@@ -30,8 +30,13 @@ services:
       - max_replication_slots=10   # max replication slots
       - -c
       - hot_standby=on             # allow read queries on standbys (also applies if this server is rebuilt as one)
+    # Wrap the image's entrypoint with start-guard.sh: if the replica has been
+    # promoted, this old primary refuses to start (prevents split brain).
+    entrypoint: ["/bin/bash", "/primary-entrypoint.sh"]
     volumes:
       - primary-data:/var/lib/postgresql/data                # database files survive container restarts
+      - ./primary-entrypoint.sh:/primary-entrypoint.sh:ro
+      - ./start-guard.sh:/start-guard.sh:ro
       - ./primary-init:/docker-entrypoint-initdb.d:ro        # init scripts, run once on an empty data volume
     ports:
       - "5433:5432"   # host:container, so tools on the host connect to localhost:5433
