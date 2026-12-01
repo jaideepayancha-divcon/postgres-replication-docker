@@ -4,11 +4,11 @@ set -e
 
 # Ignition application role and replication role.
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-EOSQL
-  CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '${REPL_PASSWORD}';
-  CREATE ROLE ignition_user WITH LOGIN PASSWORD '${IGNITION_PASSWORD}';
-  GRANT ALL PRIVILEGES ON DATABASE ${POSTGRES_DB} TO ignition_user;
+  CREATE ROLE ${REPL_USER} WITH REPLICATION LOGIN PASSWORD '${REPL_PASSWORD}';
+  CREATE ROLE ${APP_USER} WITH LOGIN PASSWORD '${APP_PASSWORD}';
+  GRANT ALL PRIVILEGES ON DATABASE ${POSTGRES_DB} TO ${APP_USER};
 EOSQL
 
 # Allow replication connections from other containers on pgnet.
 # The demo allows all addresses. Restrict this to the replica in production.
-echo "host replication replicator all scram-sha-256" >> "$PGDATA/pg_hba.conf"
+echo "host replication ${REPL_USER} all scram-sha-256" >> "$PGDATA/pg_hba.conf"

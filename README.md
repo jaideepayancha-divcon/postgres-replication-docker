@@ -11,15 +11,19 @@ pg-replication-docker/
 ├── docker-compose.yml
 ├── primary-init/
 │   └── 01-replication.sh      # creates replicator and ignition_user roles, allows replication
-└── replica-entrypoint.sh      # takes a base backup on first start, then runs as standby
+├── replica-entrypoint.sh      # takes a base backup on first start, then runs as standby
+├── failover-monitor.sh        # runs on the standby; promotes it locally if the primary goes down
+└── vm/failover-monitor.service  # systemd unit for the same script on a standby VM
 ```
 
-| Container  | Role    | Host port | Container port |
-|------------|---------|-----------|----------------|
-| pg-primary | Primary | 5433      | 5432           |
-| pg-replica | Standby | 5434      | 5432           |
+| Container  | Role                                   | Host port | Container port |
+|------------|----------------------------------------|-----------|----------------|
+| pg-primary | Primary                                | 5433      | 5432           |
+| pg-replica | Standby (also runs failover-monitor.sh) | 5434      | 5432           |
 
-Credentials in the demo (change them for anything real):
+Only PostgreSQL runs in Docker. Ignition is not part of the stack; section 4 only documents the connection properties you would enter in an external Ignition gateway.
+
+Usernames, passwords and the database name are set in `.env` (git-ignored; `.env.example` is a committed template). Compose reads it automatically. Defaults, to change for anything real:
 
 | User          | Password                 | Purpose              |
 |---------------|--------------------------|----------------------|
@@ -90,35 +94,66 @@ docker exec -it pg-replica psql -U postgres -d ignition -c "SELECT status, sende
 
 Expected: `status = streaming`, `sender_host` set to the primary's address.
 
-### 3.3 Show data flowing
+### 3.3 Show INSERT, UPDATE and DELETE replicating
+
+Run each change on the primary (port 5433), then read it back from the replica (port 5434). Replication is near-instant, so the replica query can follow immediately.
+
+Create the table and INSERT:
 
 ```bash
-docker exec -it pg-primary psql -U postgres -d ignition -c "CREATE TABLE repl_demo (id serial PRIMARY KEY, note text); INSERT INTO repl_demo (note) VALUES ('hello from primary');"
+docker exec pg-primary psql -U postgres -d ignition -c "CREATE TABLE repl_demo (id serial PRIMARY KEY, note text);"
+docker exec pg-primary psql -U postgres -d ignition -c "INSERT INTO repl_demo (note) VALUES ('row 1'), ('row 2'), ('row 3');"
+docker exec pg-replica psql -U postgres -d ignition -c "SELECT * FROM repl_demo ORDER BY id;"
 ```
 
+Expected: three rows on the replica.
+
+UPDATE:
+
 ```bash
-docker exec -it pg-replica psql -U postgres -d ignition -c "SELECT * FROM repl_demo;"
+docker exec pg-primary psql -U postgres -d ignition -c "UPDATE repl_demo SET note = 'row 2 (updated)' WHERE id = 2;"
+docker exec pg-replica psql -U postgres -d ignition -c "SELECT * FROM repl_demo ORDER BY id;"
 ```
 
-You should see the row. Then try a write on the replica, which should fail:
+Expected: row 2 shows the new text.
+
+DELETE:
 
 ```bash
-docker exec -it pg-replica psql -U postgres -d ignition -c "INSERT INTO repl_demo (note) VALUES ('should fail');"
+docker exec pg-primary psql -U postgres -d ignition -c "DELETE FROM repl_demo WHERE id = 3;"
+docker exec pg-replica psql -U postgres -d ignition -c "SELECT * FROM repl_demo ORDER BY id;"
+```
+
+Expected: row 3 is gone.
+
+Now try a write on the replica, which should fail:
+
+```bash
+docker exec pg-replica psql -U postgres -d ignition -c "INSERT INTO repl_demo (note) VALUES ('should fail');"
 ```
 
 Expected: `ERROR: cannot execute INSERT in a read-only transaction`
 
-Clean up:
+Leave `repl_demo` in place for the failover test in section 5. Drop it when finished:
 
 ```bash
-docker exec -it pg-primary psql -U postgres -d ignition -c "DROP TABLE repl_demo;"
+docker exec pg-primary psql -U postgres -d ignition -c "DROP TABLE repl_demo;"
 ```
+
+### 3.4 Which server is the standby?
+
+```bash
+docker exec pg-primary psql -U postgres -tAc "SELECT pg_is_in_recovery();"
+docker exec pg-replica psql -U postgres -tAc "SELECT pg_is_in_recovery();"
+```
+
+`t` means the server is in recovery (a read-only standby). `f` means it accepts writes (a primary).
 
 ---
 
-## 4. Connect Ignition
+## 4. Ignition connection properties (reference only)
 
-Ignition should use the two-host URL, with `targetServerType=primary` so the driver only connects to a writable server.
+Ignition is not run in this stack. If you point an external Ignition gateway at these containers, Ignition should use the two-host URL, with `targetServerType=primary` so the driver only connects to a writable server.
 
 If Ignition runs on the Docker host, use the published ports:
 
@@ -137,25 +172,47 @@ The driver tries the hosts in order and connects to the one that accepts writes.
 
 ## 5. Failover test
 
+PostgreSQL does not promote a standby by itself. `failover-monitor.sh` does it. **It runs on the standby**, inside the `pg-replica` container in this demo. It checks the primary with `pg_isready` every 2 seconds and, after 3 consecutive failures (about 6 seconds), runs `pg_ctl promote` on the local data directory. It promotes once and then exits. Tune `CHECK_INTERVAL` and `FAIL_THRESHOLD` in `docker-compose.yml`.
+
+### Where the monitor runs on the two Linux VMs
+
+| Option | Verdict |
+|--------|---------|
+| On the **standby VM** (as the `postgres` user) | **Use this.** It survives a primary outage, and promotion is local, so it needs no password or remote access to the standby. |
+| On the primary VM | Do not. It dies with the primary, so it can never promote. |
+| On a third (witness) VM | Safer, because it can tell "primary down" from "standby cut off from the network". It then needs remote promotion (`SELECT pg_promote()` as a superuser over the network). |
+
+Install on the standby VM only. [vm/failover-monitor.service](vm/failover-monitor.service) has the steps. Set `PRIMARY_HOST`, `PGDATA` and `PG_BIN` for your distribution. The monitor uses the local socket to check `pg_is_in_recovery()`, so the `postgres` OS user must be able to connect locally (the default on Debian and RHEL packages).
+
+Limits: it does not fence the old primary. If the primary looks down only because the standby VM lost the network (not because the primary failed), you get two writable servers (split brain). For production, use Patroni or repmgr, or a witness host.
+
 ### 5.1 Simulate the primary failing
+
+In one terminal, follow the monitor (its output is in the replica's log):
+
+```bash
+docker compose logs -f pg-replica
+```
+
+In another, stop the primary:
 
 ```bash
 docker stop pg-primary
 ```
 
-Ignition's primary datasource will fault or reconnect, depending on the timing. The replica keeps running and stays in standby.
+Expected monitor output: `Primary check failed (1/3)`, `(2/3)`, `(3/3)`, then `Promoting pg-replica...` and `Promotion complete`.
 
-### 5.2 Promote the replica
+### 5.2 Confirm the promotion
 
-PostgreSQL does not promote automatically. Promote it manually:
+Automatic. To promote by hand instead, run:
 
 ```bash
-docker exec -it pg-replica psql -U postgres -d ignition -c "SELECT pg_promote();"
+docker exec pg-replica psql -U postgres -d ignition -c "SELECT pg_promote();"
 ```
 
 Expected: `t`
 
-Confirm it's now writable:
+Confirm the replica is now writable:
 
 ```bash
 docker exec -it pg-replica psql -U postgres -d ignition -c "SELECT pg_is_in_recovery();"
@@ -163,10 +220,11 @@ docker exec -it pg-replica psql -U postgres -d ignition -c "SELECT pg_is_in_reco
 
 Expected: `f`
 
-Test a write:
+Confirm the data from before the failover survived, and test a write:
 
 ```bash
-docker exec -it pg-replica psql -U postgres -d ignition -c "CREATE TABLE after_failover (id int); DROP TABLE after_failover;"
+docker exec pg-replica psql -U postgres -d ignition -c "SELECT * FROM repl_demo ORDER BY id;"
+docker exec pg-replica psql -U postgres -d ignition -c "INSERT INTO repl_demo (note) VALUES ('written after failover');"
 ```
 
 ### 5.3 Confirm Ignition reconnects
@@ -207,10 +265,12 @@ The init script only runs on an empty volume, so `down -v` is required to re-cre
 | Symptom | Check |
 |---------|-------|
 | Replica keeps logging `Waiting for pg-primary...` | `docker compose ps`, then `docker compose logs pg-primary` |
-| `pg_basebackup: error: ... password authentication failed` | `REPL_PASSWORD` in `docker-compose.yml` must match the role created in `01-replication.sh`. Run `docker compose down -v` after changing it. |
+| `pg_basebackup: error: ... password authentication failed` | Check `REPL_USER` and `REPL_PASSWORD` in `.env`; the role is created from them on first start. Run `docker compose down -v` after changing it. |
 | Replica exits with a non-empty data directory error | A previous run left partial data. Run `docker compose down -v`, then start again. |
 | `pg_stat_replication` returns no rows | The replication rule is missing from `pg_hba.conf`. Check `docker exec pg-primary tail -n 3 /var/lib/postgresql/data/pg_hba.conf`. |
-| Ignition datasource faults with both hosts read-only | Neither host accepts writes. Promote the replica (section 5.2). |
+| Ignition datasource faults with both hosts read-only | Neither host accepts writes. Look for `[failover-monitor]` lines in `docker compose logs pg-replica`, or promote the replica by hand (section 5.2). |
+| Monitor never promotes | It only arms after seeing the primary up once, and it exits after one promotion. Restart the replica (`docker compose restart pg-replica`) to re-arm it. On a VM: `systemctl restart failover-monitor`. |
+| Failover monitor says `Cannot reach pg-replica` | The replica is down or still starting. Check `docker compose logs pg-replica`. |
 | Ignition URL can't reach containers | Use the published ports from the host, or put Ignition on `pgnet`. |
 
 ---
