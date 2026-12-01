@@ -1,8 +1,7 @@
 # Two PostgreSQL 16 containers on one Docker network:
 #   pg-primary - the read-write server (host port 5433)
 #   pg-replica - a read-only hot standby that streams from the primary (host port 5434)
-# The replica container also runs failover-monitor.sh, which promotes it to
-# read-write if the primary goes down.
+# Promotion is manual: run SELECT pg_promote(); on the replica (see README, section 5).
 # All usernames, passwords and the database name come from the .env file.
 
 services:
@@ -30,13 +29,8 @@ services:
       - max_replication_slots=10   # max replication slots
       - -c
       - hot_standby=on             # allow read queries on standbys (also applies if this server is rebuilt as one)
-    # Wrap the image's entrypoint with start-guard.sh: if the replica has been
-    # promoted, this old primary refuses to start (prevents split brain).
-    entrypoint: ["/bin/bash", "/primary-entrypoint.sh"]
     volumes:
       - primary-data:/var/lib/postgresql/data                # database files survive container restarts
-      - ./primary-entrypoint.sh:/primary-entrypoint.sh:ro
-      - ./start-guard.sh:/start-guard.sh:ro
       - ./primary-init:/docker-entrypoint-initdb.d:ro        # init scripts, run once on an empty data volume
     ports:
       - "5433:5432"   # host:container, so tools on the host connect to localhost:5433
@@ -52,16 +46,11 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       REPL_USER: ${REPL_USER}           # role used by pg_basebackup to copy the primary
       REPL_PASSWORD: ${REPL_PASSWORD}
-      # Failover monitor settings (see failover-monitor.sh)
-      CHECK_INTERVAL: "2"               # seconds between primary health checks
-      FAIL_THRESHOLD: "3"               # failed checks in a row before promoting
-    # Replace the image's entrypoint: take a base backup, start the monitor, start Postgres as a standby.
+    # Replace the image's entrypoint: take a base backup, then start Postgres as a standby.
     entrypoint: ["/bin/bash", "/replica-entrypoint.sh"]
-    init: true   # reaps the background failover monitor after it exits
     volumes:
       - replica-data:/var/lib/postgresql/data
       - ./replica-entrypoint.sh:/replica-entrypoint.sh:ro
-      - ./failover-monitor.sh:/failover-monitor.sh:ro
     ports:
       - "5434:5432"   # host:container, so tools on the host connect to localhost:5434
     networks: [pgnet]

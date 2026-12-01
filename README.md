@@ -1,6 +1,6 @@
 # PostgreSQL Streaming Replication in Docker: KT Runbook
 
-This runbook runs a primary and a replica as Docker containers on one host, then shows failover to the replica and how Ignition connects to both.
+This runbook runs a primary and a replica as Docker containers on one host, then shows a manual failover to the replica and how Ignition connects to both.
 
 This setup is for demonstration and training.
 
@@ -11,19 +11,13 @@ pg-replication-docker/
 ├── docker-compose.yml
 ├── primary-init/
 │   └── 01-replication.sh      # creates replicator and ignition_user roles, allows replication
-├── primary-entrypoint.sh      # runs start-guard.sh, then the normal postgres entrypoint
-├── start-guard.sh             # refuses to start an old primary if the other server was promoted
-├── replica-entrypoint.sh      # takes a base backup on first start, then runs as standby
-├── failover-monitor.sh        # runs on the standby; promotes it locally if the primary goes down
-├── vm/failover-monitor.service  # systemd unit for the same script on a standby VM
-├── vm/postgresql-guard.conf   # systemd drop-in that runs start-guard.sh before PostgreSQL starts
-└── vm/rebuild-standby.sh      # failback: rebuilds the old primary VM as a standby of the new primary
+└── replica-entrypoint.sh      # takes a base backup on first start, then runs as standby
 ```
 
 | Container  | Role                                   | Host port | Container port |
 |------------|----------------------------------------|-----------|----------------|
 | pg-primary | Primary                                | 5433      | 5432           |
-| pg-replica | Standby (also runs failover-monitor.sh) | 5434      | 5432           |
+| pg-replica | Standby                                | 5434      | 5432           |
 
 Only PostgreSQL runs in Docker. Ignition is not part of the stack; section 4 only documents the connection properties you would enter in an external Ignition gateway.
 
@@ -215,86 +209,50 @@ The driver tries the hosts in order and connects to the one that accepts writes.
 
 ---
 
-## 5. Failover test
+## 5. Failover: promote the replica manually
 
-PostgreSQL does not promote a standby by itself. `failover-monitor.sh` does it. **It runs on the standby**, inside the `pg-replica` container in this demo. It checks the primary with `pg_isready` every 2 seconds and, after 3 consecutive failures (about 6 seconds), runs `pg_ctl promote` on the local data directory. It promotes once and then exits. Tune `CHECK_INTERVAL` and `FAIL_THRESHOLD` in `docker-compose.yml`.
+Failover is **manual**. Nothing promotes the standby or demotes the old primary automatically. An operator confirms the primary is really down and then promotes the standby. This avoids a script promoting the standby when the primary is only briefly unreachable, which would leave two writable servers (split brain).
 
-### Where the monitor runs on the two Linux VMs
-
-| Option | Verdict |
-|--------|---------|
-| On the **standby VM** (as the `postgres` user) | **Use this.** It survives a primary outage, and promotion is local, so it needs no password or remote access to the standby. |
-| On the primary VM | Do not. It dies with the primary, so it can never promote. |
-| On a third (witness) VM | Safer, because it can tell "primary down" from "standby cut off from the network". It then needs remote promotion (`SELECT pg_promote()` as a superuser over the network). |
-
-#### `vm/failover-monitor.service`: running the monitor as a service on a VM
-
-[vm/failover-monitor.service](vm/failover-monitor.service) is a systemd unit file. It is for the VM installation only; the Docker demo does not use it.
-
-In Docker, `replica-entrypoint.sh` starts the monitor inside the `pg-replica` container. A VM has no such entrypoint, so systemd starts the script and keeps it running instead. The unit:
-
-- starts the monitor at boot, after `postgresql.service`
-- runs it as the `postgres` user, which needs local socket access and permission to run `pg_ctl promote` on the data directory
-- holds the settings in `Environment=` lines: `PRIMARY_HOST` (the primary VM's IP), `PGDATA`, `PG_BIN`, `CHECK_INTERVAL` and `FAIL_THRESHOLD`
-- uses `Restart=on-failure`, so it is not restarted after it exits cleanly following a promotion. Restarting it would re-arm the monitor on a server that is now the primary.
-
-Install on the **standby VM only**:
-
-```bash
-sudo install -m 0755 failover-monitor.sh /usr/local/bin/failover-monitor.sh
-sudo cp vm/failover-monitor.service /etc/systemd/system/
-# edit PRIMARY_HOST, PGDATA and PG_BIN in the unit for your distribution
-sudo systemctl daemon-reload
-sudo systemctl enable --now failover-monitor
-journalctl -u failover-monitor -f      # watch its output
-```
-
-The monitor uses the local socket to check `pg_is_in_recovery()`, so the `postgres` OS user must be able to connect locally (the default on Debian and RHEL packages).
-
-### Fencing and the start guard (keeping the old primary read-only)
-
-Two guards stop the old primary from becoming a second writable server:
-
-1. **Fencing in the monitor (`FENCE_CMD`).** Before promoting, the monitor can run a command that stops the old primary, so the two are never writable at once. On VMs this is an SSH `pg_ctl stop -m immediate`, a hypervisor power-off (strongest), or a firewall block. Set `FENCE_REQUIRED=true` to refuse to promote unless fencing succeeds, or `false` to promote anyway when the primary is unreachable. Examples are in [vm/failover-monitor.service](vm/failover-monitor.service). It is empty in the Docker demo, because the replica container cannot stop another container.
-2. **Start guard (`start-guard.sh`).** Fencing cannot reach a server that is down, and a down server can come back later. The guard runs before PostgreSQL starts. If the other server is reachable and read-write, and this server is not already a configured standby (no `standby.signal`), it **refuses to start** and tells you to rebuild it first. A rebuilt standby (see section 6) starts normally. If the peer is unreachable or the check cannot log in, the server is allowed to start (fail-open), so one dead server never blocks the other.
-
-In the demo, the guard runs in `primary-entrypoint.sh`. After the failover test, run `docker start pg-primary` and then `docker logs pg-primary`: it exits with `REFUSING TO START`. On the VMs, install [vm/postgresql-guard.conf](vm/postgresql-guard.conf) as a systemd drop-in on **both** VMs, with `PEER_HOST` set to the other VM. The check logs in as the replication role to the peer's `postgres` database, so allow that in the peer's `pg_hba.conf` and store the password in `~postgres/.pgpass` (mode 0600). Test it: if the password is wrong, the guard silently allows the start.
-
-These guards reduce split-brain risk but do not remove it. A primary that is alive but cut off from the network when the standby promotes, with `FENCE_REQUIRED=false`, still accepts writes from clients that can reach it. For production, use fencing that cannot fail silently (hypervisor power-off with `FENCE_REQUIRED=true`), or Patroni or repmgr.
-
-### 5.1 Simulate the primary failing
-
-In one terminal, follow the monitor (its output is in the replica's log):
-
-```bash
-docker compose logs -f pg-replica
-```
-
-In another, stop the primary:
+### 5.1 Simulate the primary failing (demo)
 
 ```bash
 docker stop pg-primary
 ```
 
-Expected monitor output: `Primary check failed (1/3)`, `(2/3)`, `(3/3)`, then `Promoting pg-replica...` and `Promotion complete`.
+The `pg-primary` connection in DBeaver now shows a connection error. The `pg-replica` connection still works but stays read-only.
 
-### 5.2 Confirm the promotion
+### 5.2 Before you promote: check the primary is really down
 
-Automatic. After the monitor promotes the replica, DBeaver's `pg-replica` connection may still be using its old session. Right-click it and choose **Invalidate/Reconnect**, then run in the `pg-replica` editor:
+Promote only when you are sure the primary has failed. If the old primary is still running when you promote, you will have two writable servers.
 
-```sql
-SELECT pg_is_in_recovery();
-```
+- Check from the standby that the primary does not answer. On a VM: `pg_isready -h <primary-ip> -p 5432`.
+- If the primary VM is reachable but PostgreSQL is misbehaving, stop it first: `sudo systemctl stop postgresql`.
+- If the primary VM is unreachable (power or network failure), make sure it cannot come back on its own with writes enabled. Disable the PostgreSQL service there when you can (`sudo systemctl disable postgresql`), or power the VM off from the hypervisor.
 
-Expected: `false` (it was `true` before the failover).
+### 5.3 Promote the replica
 
-To promote by hand instead of waiting for the monitor, run in the `pg-replica` editor:
+Run in the `pg-replica` DBeaver editor (demo), or in `psql` on the standby VM:
 
 ```sql
 SELECT pg_promote();
 ```
 
 Expected: `true`
+
+On a VM you can also promote from the shell, as the `postgres` user:
+
+```bash
+sudo -u postgres /usr/lib/postgresql/16/bin/pg_ctl promote -D /var/lib/postgresql/16/main   # Debian/Ubuntu
+sudo -u postgres /usr/pgsql-16/bin/pg_ctl promote -D /var/lib/pgsql/16/data                 # RHEL/Rocky
+```
+
+If DBeaver is still using the old session, right-click the `pg-replica` connection and choose **Invalidate/Reconnect**. Then confirm the server is writable:
+
+```sql
+SELECT pg_is_in_recovery();
+```
+
+Expected: `false` (it was `true` before the promotion).
 
 Confirm the data from before the failover survived, and test a write (replica):
 
@@ -303,60 +261,108 @@ SELECT * FROM repl_demo ORDER BY id;
 INSERT INTO repl_demo (note) VALUES ('written after failover');
 ```
 
-The `pg-primary` connection will show a connection error while that container is stopped. This is expected.
+Promotion is permanent. The server will not go back to read-only by itself, and it no longer follows the old primary.
 
-### 5.3 Confirm Ignition reconnects
+### 5.4 Confirm Ignition reconnects
 
 The multi-host URL now connects to `pg-replica`, because `pg-primary` is down and `pg-replica` accepts writes. Check the datasource status in the Ignition gateway and run a write from a tag or script.
 
 ---
 
-## 6. Failback
+## 6. When the old primary comes back: restore replication
 
-Do not restart the old primary as a primary. It has diverged from the new primary. The start guard enforces this: `docker start pg-primary` will exit with `REFUSING TO START` while the replica is the writable server. Rebuild it as a standby from the new primary:
+**Why replication stops.** After promotion the replica is an independent primary. The old primary, when it starts again, is also a primary: it has no `standby.signal`, and its data has diverged from the new primary. Nothing reconnects the two, so replication does not resume by itself, and writes to the old primary would never reach the new one.
 
-```bash
-docker compose stop pg-replica pg-primary
-docker compose down -v
-docker compose up -d
-```
+**Rule:** do not start the old primary as it is. Rebuild it as a standby of the new primary. The new primary keeps serving applications the whole time.
 
-`down -v` removes the volumes, so the primary is initialized again. This is a full reset. It is fine for a demo, but it discards the data.
+After the rebuild the roles are swapped: the old replica is the primary, and the old primary is the standby. They can stay that way. Ignition's two-host URL with `targetServerType=primary` connects to whichever server is writable.
 
-For a real failback, keep the data and rebuild the old primary as a standby of the new primary. See the next section.
+### 6.1 Demo (Docker): keep the data and rebuild `pg-primary` as a standby
 
-### Failback on the VMs
+`pg-replica` is now the primary. These steps copy its data into the `pg-primary` volume and start `pg-primary` as its standby. The old contents of the `pg-primary` volume are deleted, so any rows written only there are lost.
 
-**Why replication stops.** After the monitor promotes the standby, it becomes an independent primary. The old primary, when it comes back, is also a primary (it has no `standby.signal`). The two servers have diverged, and nothing reconnects them. Replication only resumes if you rebuild the old primary as a standby of the new one.
-
-**Procedure** (VM A was the primary and failed; VM B was promoted):
-
-1. **Keep VM A out of service.** Do not let clients reach VM A. With `postgresql-guard.conf` installed, VM A also refuses to start as a primary while VM B is writable. On VM A, run `sudo systemctl disable --now postgresql` (or the RHEL name, `postgresql-16`) until it is rebuilt. If VM A is only partitioned, not dead, stop its Postgres first.
-2. **Confirm VM B is the primary.** On VM B, `SELECT pg_is_in_recovery();` returns `false`. Point applications (Ignition) at VM B.
-3. **Rebuild VM A as a standby of VM B.** Run [vm/rebuild-standby.sh](vm/rebuild-standby.sh) on VM A as root:
+1. Make sure `pg-primary` is stopped:
 
    ```bash
-   sudo NEW_PRIMARY_HOST=<vm-b-ip> \
-        PGDATA=/var/lib/postgresql/16/main PG_BIN=/usr/lib/postgresql/16/bin \
-        ./rebuild-standby.sh
+   docker stop pg-primary
    ```
 
-   The script prompts for the replication password, so it does not end up in shell history or in the process list. It passes the password to PostgreSQL tools through a temporary `0600` passfile that is deleted when the script exits.
+2. Empty its data volume and copy the new primary into it with `pg_basebackup -R`:
 
-   It stops Postgres, **moves the old data aside** (it is never deleted, so any rows written to VM A after the failover can be recovered from it), copies VM B with `pg_basebackup -R`, and starts VM A as a standby. Re-enable the service afterwards: `sudo systemctl enable postgresql`.
-4. **Verify.** On VM B, `SELECT client_addr, state FROM pg_stat_replication;` shows VM A with `state = streaming`. On VM A, `SELECT pg_is_in_recovery();` returns `true`.
-5. **Swap the monitor.** The standby is now VM A, so the monitor belongs on VM A with `PRIMARY_HOST` set to VM B. On VM B, run `sudo systemctl disable --now failover-monitor`. On VM A, install the unit and enable it (section 5). The monitor only ever runs on the current standby.
-6. **Fail back to VM A (optional).** Repeat the same steps with the roles reversed: stop VM B's writes, promote VM A (`SELECT pg_promote();`), rebuild VM B as a standby. A planned switch is cleaner than a failover, because you can stop writes first.
+   ```bash
+   docker compose run --rm --no-deps --entrypoint bash pg-primary -c 'find /var/lib/postgresql/data -mindepth 1 -delete && PGPASSWORD="$REPL_PASSWORD" gosu postgres pg_basebackup -h pg-replica -p 5432 -U "$REPL_USER" -D /var/lib/postgresql/data -Fp -Xs -P -R'
+   ```
+
+   `-R` writes `standby.signal` and `primary_conninfo`, so the server starts as a standby that streams from `pg-replica`.
+
+3. Start it:
+
+   ```bash
+   docker compose up -d pg-primary
+   ```
+
+4. Verify in DBeaver. On `pg-replica` (now the primary):
+
+   ```sql
+   SELECT client_addr, state FROM pg_stat_replication;
+   ```
+
+   Expected: one row with `state = streaming`. On `pg-primary` (now the standby):
+
+   ```sql
+   SELECT pg_is_in_recovery();
+   ```
+
+   Expected: `true`. Then insert a row on `pg-replica` and read it back on `pg-primary` as in section 3.3 (the roles are swapped).
+
+If you do not need to keep the data, `docker compose down -v` followed by `docker compose up -d` resets the demo to the original layout (section 7).
+
+### 6.2 VMs: rebuild the old primary (VM A) as a standby of the new primary (VM B)
+
+Run these on **VM A**. Use your distribution's paths (Debian/Ubuntu: `PGDATA=/var/lib/postgresql/16/main`, `PG_BIN=/usr/lib/postgresql/16/bin`; RHEL/Rocky: `PGDATA=/var/lib/pgsql/16/data`, `PG_BIN=/usr/pgsql-16/bin`).
+
+1. **Confirm VM B is the primary and healthy.** On VM B, `SELECT pg_is_in_recovery();` returns `false`, and applications are using it.
+2. **Make sure PostgreSQL is stopped on VM A and will not auto-start:**
+
+   ```bash
+   sudo systemctl stop postgresql
+   sudo systemctl disable postgresql
+   ```
+
+   On Debian/Ubuntu the clustered service may be `postgresql@16-main`; on RHEL it is `postgresql-16`.
+3. **Move the old data aside.** Do not delete it yet. It holds anything written to VM A after the failover that VM B never received.
+
+   ```bash
+   export PGDATA=/var/lib/postgresql/16/main
+   sudo mv "$PGDATA" "$PGDATA.old-primary.$(date +%Y%m%d)"
+   sudo install -d -o postgres -g postgres -m 0700 "$PGDATA"
+   ```
+
+4. **Copy VM B into the empty data directory.** `-W` makes `pg_basebackup` prompt for the `replicator` password, so it is not stored in your shell history or in the process list:
+
+   ```bash
+   sudo -u postgres /usr/lib/postgresql/16/bin/pg_basebackup \
+        -h <vm-b-ip> -p 5432 -U replicator -W \
+        -D "$PGDATA" -Fp -Xs -P -R
+   ```
+
+   `-R` writes `standby.signal` and `primary_conninfo`, so VM A starts as a standby that streams from VM B.
+5. **Start VM A and re-enable the service:**
+
+   ```bash
+   sudo systemctl enable --now postgresql
+   ```
+
+6. **Verify.** On VM B: `SELECT client_addr, state FROM pg_stat_replication;` shows VM A with `state = streaming`. On VM A: `SELECT pg_is_in_recovery();` returns `true`. Make a change on VM B and confirm it appears on VM A.
+7. **Switching back to VM A as the primary (optional).** Do it as a planned switch, not a failover. Stop application writes, confirm VM A has caught up (on VM B, `SELECT client_addr, state, replay_lsn, pg_current_wal_lsn() FROM pg_stat_replication;` shows matching LSNs), stop PostgreSQL on VM B, run `SELECT pg_promote();` on VM A, then rebuild VM B as a standby of VM A with the same steps as above, swapping the roles.
 
 **One-time setup that makes this work on the VMs**
 
 - `pg_hba.conf` on **both** VMs must allow the replication user from the other VM's address (`host replication replicator <other-vm-ip>/32 scram-sha-256`). After a role swap, the new primary needs this rule too.
 - Both VMs need the same `wal_level`, `max_wal_senders`, `hot_standby` settings, because either can be the primary.
-- Store the replication password in `~postgres/.pgpass` on both VMs if you do not want to pass it on the command line.
+- On RHEL, `postgresql.conf` and `pg_hba.conf` live inside `PGDATA`, so the base backup also copies VM B's copies. Check them after the copy.
 - Optionally use a **replication slot** for the standby, so the primary keeps WAL while the standby is briefly down. Monitor disk use, because a slot for a standby that never returns fills the primary's disk.
-- If you want faster failback on a large database, `pg_rewind` can re-sync the old primary without a full copy. It needs `wal_log_hints = on` (or data checksums) on the old primary **before** the failure. `rebuild-standby.sh` uses a full `pg_basebackup` because it always works.
-
-**Preventing split brain.** The monitor cannot stop an old primary that is still running but unreachable. For production, add fencing: power off or isolate the old primary through the hypervisor or a load balancer before promoting, or use Patroni or repmgr, which handle this.
+- `pg_rewind` can re-sync the old primary without a full copy, which helps on large databases. It needs `wal_log_hints = on` (or data checksums) on the old primary **before** the failure. A full `pg_basebackup` always works.
 
 ---
 
@@ -379,9 +385,9 @@ The init script only runs on an empty volume, so `down -v` is required to re-cre
 | `pg_basebackup: error: ... password authentication failed` | Check `REPL_USER` and `REPL_PASSWORD` in `.env`; the role is created from them on first start. Run `docker compose down -v` after changing it. |
 | Replica exits with a non-empty data directory error | A previous run left partial data. Run `docker compose down -v`, then start again. |
 | `pg_stat_replication` returns no rows | The replication rule is missing from `pg_hba.conf`. In DBeaver on the primary, run `SELECT line_number, type, database, user_name, auth_method FROM pg_hba_file_rules;` and look for a `replication` row for the replication user. |
-| Ignition datasource faults with both hosts read-only | Neither host accepts writes. Look for `[failover-monitor]` lines in `docker compose logs pg-replica`, or promote the replica by hand (section 5.2). |
-| Monitor never promotes | It only arms after seeing the primary up once, and it exits after one promotion. Restart the replica (`docker compose restart pg-replica`) to re-arm it. On a VM: `systemctl restart failover-monitor`. |
-| Failover monitor says `Cannot reach pg-replica` | The replica is down or still starting. Check `docker compose logs pg-replica`. |
+| Ignition datasource faults with both hosts read-only | Neither host accepts writes. Promote the replica (section 5.3). |
+| `docker start pg-primary` after a failover | Do not. It starts as a second writable server. Rebuild it as a standby first (section 6.1). |
+| Replication not streaming after the old primary returned | It was started without being rebuilt. Rebuild it as a standby of the current primary (section 6). |
 | Ignition URL can't reach containers | Use the published ports from the host, or put Ignition on `pgnet`. |
 
 ---
