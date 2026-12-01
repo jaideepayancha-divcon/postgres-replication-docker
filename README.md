@@ -42,8 +42,16 @@ Database: `ignition`
 
 ## 2. Start the cluster
 
+Create the `.env` file from the template first. `.env` is git-ignored, so it does not exist after a fresh clone, and `docker compose` needs it for the usernames, passwords and database name:
+
 ```bash
 cd pg-replication-docker
+cp .env.example .env
+```
+
+Edit `.env` if you want different passwords, then start the cluster:
+
+```bash
 docker compose up -d
 ```
 
