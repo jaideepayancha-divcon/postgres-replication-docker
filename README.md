@@ -2,7 +2,7 @@
 
 This runbook runs a primary and a replica as Docker containers on one host, then shows failover to the replica and how Ignition connects to both.
 
-This setup is for demonstration and training. For production, follow the VM guide (`postgres_replication_kt.md`) and restrict `pg_hba.conf` to the replica's address.
+This setup is for demonstration and training.
 
 ## Project layout
 
@@ -182,7 +182,29 @@ PostgreSQL does not promote a standby by itself. `failover-monitor.sh` does it. 
 | On the primary VM | Do not. It dies with the primary, so it can never promote. |
 | On a third (witness) VM | Safer, because it can tell "primary down" from "standby cut off from the network". It then needs remote promotion (`SELECT pg_promote()` as a superuser over the network). |
 
-Install on the standby VM only. [vm/failover-monitor.service](vm/failover-monitor.service) has the steps. Set `PRIMARY_HOST`, `PGDATA` and `PG_BIN` for your distribution. The monitor uses the local socket to check `pg_is_in_recovery()`, so the `postgres` OS user must be able to connect locally (the default on Debian and RHEL packages).
+#### `vm/failover-monitor.service`: running the monitor as a service on a VM
+
+[vm/failover-monitor.service](vm/failover-monitor.service) is a systemd unit file. It is for the VM installation only; the Docker demo does not use it.
+
+In Docker, `replica-entrypoint.sh` starts the monitor inside the `pg-replica` container. A VM has no such entrypoint, so systemd starts the script and keeps it running instead. The unit:
+
+- starts the monitor at boot, after `postgresql.service`
+- runs it as the `postgres` user, which needs local socket access and permission to run `pg_ctl promote` on the data directory
+- holds the settings in `Environment=` lines: `PRIMARY_HOST` (the primary VM's IP), `PGDATA`, `PG_BIN`, `CHECK_INTERVAL` and `FAIL_THRESHOLD`
+- uses `Restart=on-failure`, so it is not restarted after it exits cleanly following a promotion. Restarting it would re-arm the monitor on a server that is now the primary.
+
+Install on the **standby VM only**:
+
+```bash
+sudo install -m 0755 failover-monitor.sh /usr/local/bin/failover-monitor.sh
+sudo cp vm/failover-monitor.service /etc/systemd/system/
+# edit PRIMARY_HOST, PGDATA and PG_BIN in the unit for your distribution
+sudo systemctl daemon-reload
+sudo systemctl enable --now failover-monitor
+journalctl -u failover-monitor -f      # watch its output
+```
+
+The monitor uses the local socket to check `pg_is_in_recovery()`, so the `postgres` OS user must be able to connect locally (the default on Debian and RHEL packages).
 
 Limits: it does not fence the old primary. If the primary looks down only because the standby VM lost the network (not because the primary failed), you get two writable servers (split brain). For production, use Patroni or repmgr, or a witness host.
 

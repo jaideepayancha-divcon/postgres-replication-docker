@@ -1,45 +1,56 @@
+# Two PostgreSQL 16 containers on one Docker network:
+#   pg-primary - the read-write server (host port 5433)
+#   pg-replica - a read-only hot standby that streams from the primary (host port 5434)
+# The replica container also runs failover-monitor.sh, which promotes it to
+# read-write if the primary goes down.
+# All usernames, passwords and the database name come from the .env file.
+
 services:
   pg-primary:
     image: postgres:16
     container_name: pg-primary
     environment:
+      # Read by the official image on first start to create the superuser and database.
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
+      # Read by primary-init/01-replication.sh to create the extra roles.
       REPL_USER: ${REPL_USER}
       REPL_PASSWORD: ${REPL_PASSWORD}
       APP_USER: ${APP_USER}
       APP_PASSWORD: ${APP_PASSWORD}
+    # Server settings that let this server stream WAL (the change log) to standbys.
     command:
       - postgres
       - -c
-      - wal_level=replica
+      - wal_level=replica          # write enough WAL for replication
       - -c
-      - max_wal_senders=10
+      - max_wal_senders=10         # max simultaneous replication connections
       - -c
-      - max_replication_slots=10
+      - max_replication_slots=10   # max replication slots
       - -c
-      - hot_standby=on
+      - hot_standby=on             # allow read queries on standbys (also applies if this server is rebuilt as one)
     volumes:
-      - primary-data:/var/lib/postgresql/data
-      - ./primary-init:/docker-entrypoint-initdb.d:ro
+      - primary-data:/var/lib/postgresql/data                # database files survive container restarts
+      - ./primary-init:/docker-entrypoint-initdb.d:ro        # init scripts, run once on an empty data volume
     ports:
-      - "5433:5432"
+      - "5433:5432"   # host:container, so tools on the host connect to localhost:5433
     networks: [pgnet]
 
   pg-replica:
     image: postgres:16
     container_name: pg-replica
     depends_on:
-      - pg-primary
+      - pg-primary   # start order only; replica-entrypoint.sh also waits until the primary accepts connections
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      REPL_USER: ${REPL_USER}
+      REPL_USER: ${REPL_USER}           # role used by pg_basebackup to copy the primary
       REPL_PASSWORD: ${REPL_PASSWORD}
       # Failover monitor settings (see failover-monitor.sh)
-      CHECK_INTERVAL: "2"
-      FAIL_THRESHOLD: "3"
+      CHECK_INTERVAL: "2"               # seconds between primary health checks
+      FAIL_THRESHOLD: "3"               # failed checks in a row before promoting
+    # Replace the image's entrypoint: take a base backup, start the monitor, start Postgres as a standby.
     entrypoint: ["/bin/bash", "/replica-entrypoint.sh"]
     init: true   # reaps the background failover monitor after it exits
     volumes:
@@ -47,12 +58,14 @@ services:
       - ./replica-entrypoint.sh:/replica-entrypoint.sh:ro
       - ./failover-monitor.sh:/failover-monitor.sh:ro
     ports:
-      - "5434:5432"
+      - "5434:5432"   # host:container, so tools on the host connect to localhost:5434
     networks: [pgnet]
 
+# Named volumes hold the database files. `docker compose down -v` deletes them.
 volumes:
   primary-data:
   replica-data:
 
+# Private network; containers reach each other by service name (pg-primary, pg-replica).
 networks:
   pgnet:
